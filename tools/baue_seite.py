@@ -1001,6 +1001,10 @@ s = s[:a] + r"""  /* ---- Vergleich zweier Stände, Tag für Tag (interne Merker
     var server = (a.daten && hatEintraege(a.daten)) ? a.daten : null;
     var sZeit = +a.zeit || 0;
     if(!server) return false;
+    if(a.wiederhergestellt && sZeit > zeit){      /* von Hand wiederhergestellt: gilt */
+      if(hatEintraege(daten)) await sichereLokal("vor-wiederherstellung", besitzer || k);
+      daten = server; zeit = sZeit; sync = sZeit; besitzer = k; konflikt = null; lokalSichern(); return true;
+    }
     if(!hatEintraege(daten) || besitzer !== k){
       if(hatEintraege(daten)) await sichereLokal("vor-uebernahme", besitzer);
       daten = server; zeit = sZeit; sync = sZeit; besitzer = k; lokalSichern(); return true;

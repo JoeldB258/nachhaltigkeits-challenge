@@ -92,6 +92,18 @@ const K = (n) => "frei-" + n.toLowerCase().replace(/[^a-z0-9]+/g, "-");
   await gina.reload(); await gina.waitForTimeout(2500);
   pruefe("Handy übernimmt still den vollständigeren Stand (2 Tage)", (await gina.isHidden("#konflikt")) && (await gina.textContent("#bTage")).trim() === "2");
 
+  console.log("4) Von Hand wiederhergestellter Stand hat Vorrang (Fall Joel)");
+  // Fritz' Gerät hat 1 Tag; Server bekommt einen wiederhergestellten Stand mit 2 Tagen
+  await post(fritz, { action: "stand", kennung: K("Test Fritz"), name: "Test Fritz", person: "", tage: 2, oeko: 20, sozial: 0, woche: 0, schnitt: 10,
+    zeit: Date.now() + 1000, wiederhergestellt: true,
+    daten: { "2026-11-09": { weg: ["oev"], dienst: "keine", essen: ["vegi"], buero: ["aus", "druck"] },
+             "2026-11-10": { weg: ["oev"], dienst: "keine", essen: ["vegi"], buero: ["aus", "druck"] } } });
+  await fritz.reload(); await fritz.waitForTimeout(3000);
+  pruefe("Keine Rückfrage, Gerät übernimmt den wiederhergestellten Stand", (await fritz.isHidden("#konflikt")) && (await fritz.textContent("#bTotal")).trim() === "20",
+    (await fritz.textContent("#bTotal")).trim() + " P");
+  const sichW = (await api(fritz, "action=sicherungen&kennung=" + K("Test Fritz"))).sicherungen;
+  pruefe("Alter Gerätestand vorher gesichert", sichW.some((x) => x.grund === "vor-wiederherstellung"));
+
   for (const k of ["Test Dora", "Test Emil", "Test Fritz", "Test Gina"].map(K).concat(["lena"]))
     await post(gina, { action: "standWeg", kennung: k });
   console.log("JS-Fehler: " + (fehler.length ? fehler.join(" | ") : "keine"));

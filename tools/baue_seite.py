@@ -917,5 +917,233 @@ ersetze("""    var l = Array.isArray(e[kat.id]) ? e[kat.id] : [];
         """    var l = gewaehlt(e, kat);
     e[kat.id] = (l.indexOf(opt.id)!==-1) ? l.filter(function(x){return x!==opt.id;}) : l.concat(opt.id);""")
 
+
+# ============ Schutz vor fremdem Überschreiben, Sicherungen, Rückfrage (14.12.2026)
+ersetze('  var modus="lokal", daten={}, db=null, uid=null, kuerzel="", person="", zeit=0, sync=0, kette=Promise.resolve();',
+        '  var modus="lokal", daten={}, db=null, uid=null, kuerzel="", person="", zeit=0, sync=0, kette=Promise.resolve();\n'
+        '  var besitzer="", konflikt=null;   /* besitzer: wem der lokale Stand gehört */')
+ersetze('person = roh.person || ""; zeit = +roh.zeit || 0; sync = +roh.sync || 0;',
+        'person = roh.person || ""; zeit = +roh.zeit || 0; sync = +roh.sync || 0;\n'
+        '        besitzer = roh.besitzer || (hatEintraege(daten) ? kennung() : "");')
+ersetze('JSON.stringify({tage:daten, kuerzel:kuerzel, person:person, zeit:zeit, sync:sync})); }',
+        'JSON.stringify({tage:daten, kuerzel:kuerzel, person:person, zeit:zeit, sync:sync, besitzer:besitzer})); }')
+ersetze('        if(probe && probe.ok){ modus="api"; await holeEigene(); return; }',
+        '        if(probe && probe.ok){\n'
+        '          modus="api";\n'
+        '          if(hatEintraege(daten)) await sichereLokal("start", besitzer || kennung());\n'
+        '          await holeEigene();\n'
+        '          return;\n'
+        '        }')
+
+a = s.index("  /* Holt den eigenen Stand vom Server. Übernimmt ihn, wenn er neuer ist als der")
+b = s.index("  /* Kennung ohne Konto: die gewählte Person, sonst der eingetippte Name.")
+s = s[:a] + r"""  /* ---- Vergleich zweier Stände, Tag für Tag (interne Merker mit _ zählen nicht) */
+  function leerEintrag(e){
+    return !e || Object.keys(e).filter(function(k){ return k.charAt(0)!=="_"; }).every(function(k){
+      var v = e[k]; return v==null || v==="" || (Array.isArray(v) && !v.length); });
+  }
+  function eintraegeVon(d){
+    var m = {};
+    Object.keys(d||{}).forEach(function(k){
+      if(k==="wochen"){
+        var w = d.wochen || {};
+        Object.keys(w).forEach(function(i){
+          if(Array.isArray(w[i]) && w[i].length) m["w:"+i] = JSON.stringify(w[i].slice().sort()); });
+      } else if(!leerEintrag(d[k])){
+        var o = {}; Object.keys(d[k]).sort().forEach(function(x){
+          if(x.charAt(0)==="_") return;
+          var v = d[k][x]; o[x] = Array.isArray(v) ? v.slice().sort() : v; });
+        m[k] = JSON.stringify(o);
+      }
+    });
+    return m;
+  }
+  function vergleich(lokal, server){
+    var L = eintraegeVon(lokal), S = eintraegeVon(server);
+    var lInS = Object.keys(L).every(function(k){ return S[k]===L[k]; });
+    var sInL = Object.keys(S).every(function(k){ return L[k]===S[k]; });
+    if(lInS && sInL) return "gleich";
+    if(lInS) return "server-mehr";
+    if(sInL) return "lokal-mehr";
+    return "konflikt";
+  }
+  function zusammenfassung(d){
+    var t=0, p=0;
+    TAGE.forEach(function(x){ var e=(d||{})[x.key]; if(istErfasst(e)){ t++; p+=punkteVon(e); } });
+    return {tage:t, punkte:p};
+  }
+
+  /* ---- Sicherungen: Kopie auf den Server, bevor ein Stand verworfen oder ersetzt wird */
+  async function sichereStand(d, z, wem, grund){
+    if(modus!=="api" || !hatEintraege(d)) return;
+    var marke = (wem||"")+"|"+grund.split("-")[0]+"|"+JSON.stringify(d).length+"|"+z;
+    try{ if(window.localStorage.getItem("zt-sicherung-marke")===marke) return; }catch(e){}
+    try{
+      var r = await Netz.senden({action:"sicherung", kennung: wem||"", person: person, kuerzel: kuerzel,
+        daten: d, zeit: z, grund: grund, geraet: (navigator.userAgent||"").slice(0,40)});
+      if(r && r.ok){ try{ window.localStorage.setItem("zt-sicherung-marke", marke); }catch(e){} }
+    }catch(e){}
+  }
+  function sichereLokal(grund, wem){ return sichereStand(daten, zeit, wem, grund); }
+
+  function neuZeichnen(){ try{ baueTage(); baueKarten(); baueWochen(); aktualisiere(false); }catch(e){} }
+
+  /* Holt den eigenen Stand vom Server und gleicht ihn mit diesem Gerät ab.
+     Ist einer der beiden vollständiger, gilt dieser. Weichen sie sonst ab,
+     wird nachgefragt und bis dahin nichts gespeichert. Nichts wird verworfen,
+     ohne vorher als Sicherung auf den Server zu gehen. */
+  async function holeEigene(){
+    if(modus!=="api") return false;
+    var k = kennung(); if(!k) return false;
+    var a;
+    try{ a = await Netz.holen("action=mein&kennung="+encodeURIComponent(k)); }catch(e){ return false; }
+    if(!a || !a.ok) return false;
+    var server = (a.daten && hatEintraege(a.daten)) ? a.daten : null;
+    var sZeit = +a.zeit || 0;
+    if(!server) return false;
+    if(!hatEintraege(daten) || besitzer !== k){
+      if(hatEintraege(daten)) await sichereLokal("vor-uebernahme", besitzer);
+      daten = server; zeit = sZeit; sync = sZeit; besitzer = k; lokalSichern(); return true;
+    }
+    var v = vergleich(daten, server);
+    if(v==="gleich"){ sync = Math.max(sync, sZeit); lokalSichern(); return false; }
+    if(v==="server-mehr"){
+      await sichereLokal("vor-uebernahme", k);
+      daten = server; zeit = sZeit; sync = sZeit; lokalSichern(); return true;
+    }
+    if(v==="lokal-mehr"){ sync = Math.max(sync, sZeit); lokalSichern(); sichern(); return false; }
+    await sichereLokal("konflikt-geraet", k);
+    await sichereStand(server, sZeit, k, "konflikt-server");
+    konflikt = {server: server, serverZeit: sZeit};
+    zeigeKonflikt();
+    return false;
+  }
+
+  /* Wechsel der Person auf diesem Gerät. Der lokale Stand gehört der bisherigen
+     Person und wird nie unter dem neuen Namen gespeichert. */
+  async function wechsle(neuPerson, neuKuerzel){
+    var alt = besitzer;
+    person = neuPerson || ""; kuerzel = neuKuerzel || "";
+    var k = kennung();
+    konflikt = null; versteckeKonflikt();
+    if(!k){ lokalSichern(); return false; }
+    var geleert = false;
+    if(hatEintraege(daten) && alt && alt !== k){
+      await sichereLokal("personenwechsel", alt);
+      daten = {}; zeit = 0; sync = 0; geleert = true;
+    }
+    besitzer = k;
+    lokalSichern();
+    var neu = await holeEigene();
+    return neu || geleert;
+  }
+
+  /* ---- Rückfrage bei zwei verschiedenen Ständen */
+  function datumKurz(z){
+    if(!z) return "unbekannt";
+    var d = new Date(z);
+    return d.getDate()+"."+(d.getMonth()+1)+"., "+String(d.getHours()).padStart(2,"0")+":"+String(d.getMinutes()).padStart(2,"0")+" Uhr";
+  }
+  function zeigeKonflikt(){
+    var box = document.getElementById("konflikt"); if(!box || !konflikt) return;
+    var g = zusammenfassung(daten), sv = zusammenfassung(konflikt.server);
+    var p = personVon(person), name = p ? p.name : (kuerzel || "dich");
+    document.getElementById("konfliktText").textContent =
+      "Für «"+name+"» ist auf diesem Gerät ein anderer Stand gespeichert als im gemeinsamen Speicher. "
+      + "Bitte wähle den Stand, der wirklich deiner ist. Der andere bleibt als Sicherung erhalten.";
+    document.getElementById("konfliktGeraet").textContent =
+      "Stand dieses Geräts: "+g.tage+(g.tage===1?" Tag, ":" Tage, ")+g.punkte+" Punkte (zuletzt "+datumKurz(zeit)+")";
+    document.getElementById("konfliktServer").textContent =
+      "Gemeinsamer Stand: "+sv.tage+(sv.tage===1?" Tag, ":" Tage, ")+sv.punkte+" Punkte (zuletzt "+datumKurz(konflikt.serverZeit)+")";
+    box.hidden = false;
+    try{ box.scrollIntoView({block:"start"}); }catch(e){}
+  }
+  function versteckeKonflikt(){ var box = document.getElementById("konflikt"); if(box) box.hidden = true; }
+  function loese(wahl){
+    if(!konflikt) return;
+    var k = konflikt; konflikt = null; versteckeKonflikt();
+    if(wahl==="server"){
+      daten = k.server; zeit = k.serverZeit; sync = k.serverZeit; lokalSichern(); neuZeichnen();
+      if(typeof zeigGespeichert==="function") zeigGespeichert();
+      return;
+    }
+    /* Gerätestand gilt: nichts vom Server dazumischen */
+    sync = Math.max(sync, k.serverZeit);
+    sichern(); neuZeichnen();
+    if(typeof zeigGespeichert==="function") zeigGespeichert();
+  }
+  (function(){
+    var g = document.getElementById("konfliktGeraet"), sv = document.getElementById("konfliktServer");
+    if(g) g.addEventListener("click", function(){ loese("geraet"); });
+    if(sv) sv.addEventListener("click", function(){ loese("server"); });
+  })();
+
+""" + s[b:]
+
+ersetze("""  async function apiSichern(){
+      var k = kennung();
+      if(!k) return;""", """  async function apiSichern(){
+      if(konflikt) return;                       /* erst nach der Rückfrage */
+      var k = kennung();
+      if(!k) return;
+      if(besitzer && besitzer !== k) return;     /* nie fremden Stand unter diesem Namen */""")
+ersetze("""        sync = jetzt; lokalSichern();
+        if(typeof Team!=="undefined" && Team.frisch) Team.frisch();""",
+        """        sync = jetzt; besitzer = k; lokalSichern();
+        if(typeof Team!=="undefined" && Team.frisch) Team.frisch();""")
+ersetze("    start:start, sichern:sichern, holeEigene:holeEigene,",
+        "    start:start, sichern:sichern, holeEigene:holeEigene, wechsle:wechsle,\n"
+        "    get konflikt(){ return !!konflikt; },")
+
+# Bedienelemente: Personenwechsel und freier Name nur noch über wechsle()
+a = s.index('document.getElementById("personWahl").addEventListener("change",function(){')
+b = s.index('document.getElementById("wieder").addEventListener("click"')
+s = s[:a] + r"""function nachWechsel(neu){
+  if(neu){ baueTage(); baueKarten(); baueWochen(); aktualisiere(false); }
+  zeigeKuerzel();
+  if(Speicher.kennung() && !Speicher.konflikt){ Speicher.sichern(); zeigGespeichert(); }
+}
+document.getElementById("personWahl").addEventListener("change",function(){
+  var v = this.value, feld = document.getElementById("kuerzelFeld");
+  feld.hidden = (v!=="andere");
+  if(v==="andere"){ feld.hidden=false; feld.value=""; feld.focus(); return; }
+  var p = personVon(v);
+  Speicher.wechsle(v || "", (v && p) ? p.name : "").then(nachWechsel);
+});
+/* Freier Name: erst übernehmen, wenn fertig getippt (Feld verlassen oder Enter) */
+document.getElementById("kuerzelFeld").addEventListener("input",function(){
+  var v = this.value.trim().slice(0,24);
+  var p2 = document.getElementById("avaVorschau");
+  if(p2) p2.innerHTML = v ? avatarHtml("", v) : "";
+});
+function freiUebernehmen(){
+  var v = document.getElementById("kuerzelFeld").value.trim().slice(0,24);
+  if(!v || (Speicher.kuerzel === v && !Speicher.person)){ zeigeKuerzel(); return; }
+  Speicher.wechsle("", v).then(nachWechsel);
+}
+document.getElementById("kuerzelFeld").addEventListener("blur", freiUebernehmen);
+document.getElementById("kuerzelFeld").addEventListener("keydown", function(ev){
+  if(ev.key==="Enter"){ ev.preventDefault(); this.blur(); }
+});
+""" + s[b:]
+
+# Markup und Gestaltung der Rückfrage
+ersetze('<div class="statusband" id="statusband" hidden>',
+        '<div class="konflikt" id="konflikt" hidden role="alertdialog" aria-labelledby="konfliktTitel">\n'
+        '  <b id="konfliktTitel">Zwei verschiedene Stände gefunden</b>\n'
+        '  <p id="konfliktText"></p>\n'
+        '  <div class="kwahl">\n'
+        '    <button class="knopf" id="konfliktGeraet" type="button"></button>\n'
+        '    <button class="knopf zweit" id="konfliktServer" type="button"></button>\n'
+        '  </div>\n'
+        '</div>\n'
+        '<div class="statusband" id="statusband" hidden>')
+ersetze('.zipzeile{margin:22px 0 0}', '.zipzeile{margin:22px 0 0}\n'
+  '.konflikt{margin:16px 0 0;border:2px solid #C62828;border-radius:var(--r);padding:16px 18px;background:#FFF5F5}\n'
+  '.konflikt b{font-family:\'HND\',Arial,sans-serif;font-weight:normal;font-size:17px;display:block;margin:0 0 6px}\n'
+  '.konflikt p{margin:0 0 12px;font-size:14px}\n'
+  '.kwahl{display:flex;flex-direction:column;gap:10px;max-width:560px}\n'
+  '.kwahl .knopf{text-align:left;white-space:normal}')
+
 ziel.write_text(s, encoding="utf-8")
 print("geschrieben:", ziel, len(s), "Zeichen")
